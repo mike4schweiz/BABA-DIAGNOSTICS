@@ -1,0 +1,30 @@
+name: Temporary diagnostic preview
+on:
+  push:
+    paths: ['.github/workflows/preview.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Deploy harmless diagnostic and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$(mktemp -d)"
+          trap 'rm -rf "$PWD"' EXIT
+          printf '%s\n' 'export default {fetch(request){const u=new URL(request.url);return new Response(request.method==="GET"&&u.pathname==="/health" ? JSON.stringify({status:"ok",pc_control:false}) : "Not found",{status:request.method==="GET"&&u.pathname==="/health"?200:404,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}})}};' > worker.mjs
+          printf '%s\n' '{"name":"baba-diagnostics","main":"worker.mjs","compatibility_date":"2026-12-01","workers_dev":true}' > wrangler.json
+          npm install --no-audit --no-fund --save-exact wrangler@4.102.0 > install.log 2>&1 || { echo "Wrangler installation failed"; exit 1; }
+          npx --no-install wrangler deploy --temporary > deploy.log 2>&1 || { echo "Temporary deployment failed (private output suppressed)"; exit 1; }
+          url=$(grep -oE 'https://baba-diagnostics\.[a-z0-9-]+\.workers\.dev' deploy.log | head -1)
+          test -n "$url"
+          echo "Diagnostic URL: $url"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors "$url/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"status":"ok","pc_control":False}; print("Health test passed")'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/health")" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url/unknown")" = 404
+          echo "All three online tests passed"
