@@ -1,0 +1,21 @@
+import worker from './worker.mjs';import assert from 'node:assert/strict';
+const env={ISSUER:'https://issuer.test',RESOURCE:'https://example.test/mcp',JWKS_URL:'https://issuer.test/keys'};
+const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);const jwk={...await crypto.subtle.exportKey('jwk',pair.publicKey),kid:'test',alg:'RS256',use:'sig'};globalThis.fetch=async url=>{assert.equal(url,env.JWKS_URL);return Response.json({keys:[jwk]})};
+const b=x=>Buffer.from(JSON.stringify(x)).toString('base64url');const now=Math.floor(Date.now()/1000);async function sign(over={},head={}){const h=b({alg:'RS256',typ:'at+jwt',kid:'test',...head}),p=b({iss:env.ISSUER,aud:env.RESOURCE,exp:now+300,iat:now,sub:'test',client_id:'test',jti:'test',scope:'diagnostics:read',...over});return h+'.'+p+'.'+Buffer.from(await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(h+'.'+p))).toString('base64url')}
+const good=await sign();const rpc=(method,params)=>({jsonrpc:'2.0',id:1,method,params});const call=(body=rpc('ping'),opts={})=>worker.fetch(new Request('https://example.test'+(opts.path??'/mcp'),{method:opts.method??'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',Authorization:'Bearer '+good,...opts.headers},body:opts.method==='GET'||opts.method==='DELETE'?undefined:typeof body==='string'?body:JSON.stringify(body)}),opts.env??env);let n=0;async function test(name,fn){await fn();console.log('PASS '+name);n++}const status=(r,s)=>assert.equal(r.status,s);
+await test('valid signed access token',async()=>status(await call(),200));
+for(const [name,claims,expected] of [['issuer',{iss:'https://other.test'},401],['audience',{aud:'other'},401],['expired',{exp:now-1},401],['future nbf',{nbf:now+100},401],['future iat',{iat:now+100},401],['long lifetime',{exp:now+7200},401],['scope',{scope:'other'},403],['missing subject',{sub:null},401],['missing client',{client_id:null},401],['missing jti',{jti:null},401],['array audience',{aud:[env.RESOURCE]},200]])await test(name,async()=>status(await call(undefined,{headers:{Authorization:'Bearer '+await sign(claims)}}),expected));
+for(const [name,head] of [['none',{alg:'none'}],['wrong type',{typ:'JWT'}],['unknown key',{kid:'unknown'}],['critical header',{crit:['x']} ]])await test(name,async()=>status(await call(undefined,{headers:{Authorization:'Bearer '+await sign({},head)}}),401));
+await test('tampered signature',async()=>{const [h,p,s]=good.split('.');status(await call(undefined,{headers:{Authorization:'Bearer '+h+'.'+p+'.'+(s[0]==='A'?'B':'A')+s.slice(1)}}),401)});
+await test('missing bearer challenge',async()=>{const r=await call(undefined,{headers:{Authorization:''}});status(r,401);assert.match(r.headers.get('WWW-Authenticate'),/resource_metadata=/)});
+await test('metadata public',async()=>{const r=await call(null,{method:'GET',path:'/.well-known/oauth-protected-resource/mcp',headers:{Authorization:''}});status(r,200);assert.equal((await r.json()).resource,env.RESOURCE)});
+await test('missing config fails closed',async()=>status(await call(undefined,{env:{}}),503));
+await test('origin blocked',async()=>status(await call(undefined,{headers:{Origin:'https://evil.test'}}),403));
+await test('initialize',async()=>{const r=await call(rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'test',version:'1'}}));assert.equal((await r.json()).result.serverInfo.version,'0.8.0')});
+await test('list only four diagnostic tools',async()=>assert.equal((await (await call(rpc('tools/list'))).json()).result.tools.length,4));
+await test('shell unavailable',async()=>assert.equal((await (await call(rpc('tools/call',{name:'shell'}))).json()).error.code,-32602));
+await test('ping metadata',async()=>assert.deepEqual((await (await call(rpc('ping',{_meta:{}}))).json()).result,{}));
+await test('notification',async()=>status(await call({jsonrpc:'2.0',method:'notifications/initialized'}),202));
+await test('GET no stream',async()=>status(await call(null,{method:'GET'}),405));
+await test('oversize',async()=>status(await call('x'.repeat(8193)),413));
+console.log(`${n} tests passed`);
